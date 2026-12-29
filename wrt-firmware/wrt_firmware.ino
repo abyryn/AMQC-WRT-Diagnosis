@@ -17,6 +17,7 @@
 #include "ecu_data.h"
 #include "ecu_manager.h"
 #include "ring_buffer.h"
+#include "lcd_ui.h"
 
 // ============================================
 // Global Objects
@@ -24,6 +25,7 @@
 BluetoothSerial SerialBT;
 ECUManager ecuManager;
 SensorRingBuffer loggerBuffer;
+LcdUI lcdUI;
 
 // ---- State Variables ----
 volatile bool btConnected = false;
@@ -41,6 +43,7 @@ TaskHandle_t taskKLine = NULL;
 TaskHandle_t taskECUPoll = NULL;
 TaskHandle_t taskBTSerial = NULL;
 TaskHandle_t taskLogger = NULL;
+TaskHandle_t taskLCD = NULL;
 
 // ---- Semaphore ----
 SemaphoreHandle_t klineMutex;
@@ -66,19 +69,20 @@ void btCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
 }
 
 // ============================================
-// SEND JSON RESPONSE VIA BLUETOOTH
+// SEND JSON RESPONSE VIA BLUETOOTH & USB SERIAL
 // ============================================
 void sendBTResponse(const char* type, JsonDocument& doc) {
-  if (!btConnected) return;
-
   doc["type"] = type;
   doc["ts"] = millis();
 
   String output;
   serializeJson(doc, output);
-  output += "\n"; // Delimiter for mobile app parser
+  output += "\n"; // Delimiter for mobile & laptop web serial parser
 
-  SerialBT.print(output);
+  if (btConnected) {
+    SerialBT.print(output);
+  }
+  Serial.print(output);
 }
 
 void sendBTError(const char* message) {
@@ -125,25 +129,71 @@ void processCommand(const String& input) {
 
   // ---- Connect ECU ----
   if (strcmp(cmd, "connect") == 0) {
-    int mode = cmdDoc["mode"] | INIT_AUTO;
-    bool success = false;
+    InitMode mode = INIT_AUTO;
+    if (cmdDoc["mode"].is<const char*>()) {
+      const char* modeStr = cmdDoc["mode"];
+      if (strcasecmp(modeStr, "fast") == 0) mode = INIT_FAST;
+      else if (strcasecmp(modeStr, "5baud") == 0) mode = INIT_5BAUD;
+      else mode = INIT_AUTO;
+    } else if (cmdDoc["mode"].is<int>()) {
+      int m = cmdDoc["mode"].as<int>();
+      if (m == INIT_FAST || m == INIT_5BAUD || m == INIT_AUTO) {
+        mode = (InitMode)m;
+      }
+    }
 
-    if (xSemaphoreTake(klineMutex, pdMS_TO_TICKS(5000))) {
-      success = ecuManager.connect((InitMode)mode);
+    bool success = false;
+    ecuPollingActive = false;
+
+    if (xSemaphoreTake(klineMutex, pdMS_TO_TICKS(25000))) {
+      if (cmdDoc["tx_invert"].is<bool>() || cmdDoc["rx_invert"].is<bool>()) {
+        bool txInv = cmdDoc["tx_invert"] | false;
+        bool rxInv = cmdDoc["rx_invert"] | false;
+        ecuManager.setPolarity(txInv, rxInv);
+      }
+      success = ecuManager.connect(mode);
       if (success) {
-        ecuManager.readECUInfo(&ecuInfo);
+        ecuInfo = ecuManager.getECUInfo();
+        memset(&currentLiveData, 0, sizeof(currentLiveData));
         ecuPollingActive = true;
       }
       xSemaphoreGive(klineMutex);
     }
 
+    const KLineDiagInfo& diag = ecuManager.getDiagInfo();
     JsonDocument doc;
     doc["success"] = success;
+    doc["loopback_ok"] = diag.loopback_ok;
+    doc["tx_inverted"] = diag.tx_inverted;
+    doc["rx_inverted"] = diag.rx_inverted;
+    doc["rx_idle_high"] = diag.rx_idle_high;
     if (success) {
       doc["part_number"] = ecuInfo.part_number;
       doc["firmware"] = ecuInfo.firmware_ver;
+      doc["init_mode"] = (ecuInfo.init_mode == INIT_5BAUD) ? "5baud" : "fast";
+    } else {
+      doc["error"] = ecuManager.getDiagShortMessage();
     }
     sendBTResponse("connect_result", doc);
+  }
+
+  // ---- Hardware Loopback & 4N35 Optocoupler Self-Test ----
+  else if (strcmp(cmd, "hw_test") == 0) {
+    KLineDiagInfo diag;
+    bool ok = false;
+    if (xSemaphoreTake(klineMutex, pdMS_TO_TICKS(3000))) {
+      ok = ecuManager.runHardwareDiag(&diag);
+      xSemaphoreGive(klineMutex);
+    }
+    JsonDocument doc;
+    doc["success"] = ok;
+    doc["loopback_ok"] = diag.loopback_ok;
+    doc["tx_inverted"] = diag.tx_inverted;
+    doc["rx_inverted"] = diag.rx_inverted;
+    doc["rx_use_pullup"] = diag.rx_use_pullup;
+    doc["rx_idle_high"] = diag.rx_idle_high;
+    doc["message"] = ok ? "K-Line 4N35 Loopback OK" : ecuManager.getDiagShortMessage();
+    sendBTResponse("hw_test_result", doc);
   }
 
   // ---- Disconnect ECU ----
@@ -230,6 +280,10 @@ void processCommand(const String& input) {
 
   // ---- ECU Info ----
   else if (strcmp(cmd, "ecu_info") == 0) {
+    if (ecuManager.isConnected() && xSemaphoreTake(klineMutex, pdMS_TO_TICKS(3000))) {
+      ecuManager.readECUInfo(&ecuInfo);
+      xSemaphoreGive(klineMutex);
+    }
     JsonDocument doc;
     doc["success"] = ecuManager.isConnected();
     doc["part_number"] = ecuInfo.part_number;
@@ -348,26 +402,44 @@ void processCommand(const String& input) {
 // FreeRTOS TASKS
 // ============================================
 
-// ---- Task: BT Serial Manager (Core 1) ----
+// ---- Task: BT & USB Serial Manager (Core 1) ----
 void taskBTSerialFunc(void* param) {
-  String inputBuffer = "";
+  String btInputBuffer = "";
+  String usbInputBuffer = "";
 
   while (true) {
-    // Read incoming BT data
+    // 1. Read incoming Bluetooth SPP data
     while (SerialBT.available()) {
       char c = SerialBT.read();
       if (c == '\n' || c == '\r') {
-        if (inputBuffer.length() > 0) {
-          processCommand(inputBuffer);
-          inputBuffer = "";
+        if (btInputBuffer.length() > 0) {
+          processCommand(btInputBuffer);
+          btInputBuffer = "";
         }
       } else {
-        inputBuffer += c;
-        if (inputBuffer.length() > 2048) {
-          inputBuffer = ""; // Prevent overflow
+        btInputBuffer += c;
+        if (btInputBuffer.length() > 2048) {
+          btInputBuffer = ""; // Prevent overflow
         }
       }
     }
+
+    // 2. Read incoming USB Serial data (for Laptop Web Serial connection)
+    while (Serial.available()) {
+      char c = Serial.read();
+      if (c == '\n' || c == '\r') {
+        if (usbInputBuffer.length() > 0) {
+          processCommand(usbInputBuffer);
+          usbInputBuffer = "";
+        }
+      } else {
+        usbInputBuffer += c;
+        if (usbInputBuffer.length() > 2048) {
+          usbInputBuffer = ""; // Prevent overflow
+        }
+      }
+    }
+
     vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
@@ -375,32 +447,33 @@ void taskBTSerialFunc(void* param) {
 // ---- Task: ECU Poller (Core 0) ----
 void taskECUPollFunc(void* param) {
   while (true) {
-    if (ecuPollingActive && ecuManager.isConnected()) {
+    if (ecuManager.isConnected()) {
+      bool gotLive = false;
+
       if (xSemaphoreTake(klineMutex, pdMS_TO_TICKS(1000))) {
-        // Read live data
-        ecuManager.readLiveData(&currentLiveData);
-
-        // Keep-alive
-        ecuManager.sendKeepAlive();
-
-        xSemaphoreGive(klineMutex);
-
-        // Stream live data to BT if connected
-        if (btConnected) {
-          JsonDocument doc;
-          JsonObject d = doc["data"].to<JsonObject>();
-          d["rpm"] = currentLiveData.rpm;
-          d["tps"] = currentLiveData.tps_volt;
-          d["ect"] = currentLiveData.ect_celsius;
-          d["iat"] = currentLiveData.iat_celsius;
-          d["map"] = currentLiveData.map_kpa;
-          d["o2"] = currentLiveData.o2_volt;
-          d["battery"] = currentLiveData.battery_volt;
-          d["iacv"] = currentLiveData.iacv_pct;
-          d["fuel_trim"] = currentLiveData.fuel_trim_pct;
-          d["speed"] = currentLiveData.vehicle_speed;
-          sendBTResponse("live_data", doc);
+        if (ecuPollingActive) {
+          gotLive = ecuManager.readLiveData(&currentLiveData);
         }
+        // Keep-alive only sends a packet if bus has been idle >= 2s
+        ecuManager.sendKeepAlive();
+        xSemaphoreGive(klineMutex);
+      }
+
+      if (gotLive) {
+        // Stream live data to BT & USB Serial
+        JsonDocument doc;
+        JsonObject d = doc["data"].to<JsonObject>();
+        d["rpm"] = currentLiveData.rpm;
+        d["tps"] = currentLiveData.tps_volt;
+        d["ect"] = currentLiveData.ect_celsius;
+        d["iat"] = currentLiveData.iat_celsius;
+        d["map"] = currentLiveData.map_kpa;
+        d["o2"] = currentLiveData.o2_volt;
+        d["battery"] = currentLiveData.battery_volt;
+        d["iacv"] = currentLiveData.iacv_pct;
+        d["fuel_trim"] = currentLiveData.fuel_trim_pct;
+        d["speed"] = currentLiveData.vehicle_speed;
+        sendBTResponse("live_data", doc);
       }
     }
     vTaskDelay(pdMS_TO_TICKS(ECU_POLL_INTERVAL_MS));
@@ -431,6 +504,8 @@ void taskLoggerFunc(void* param) {
 
 // ---- Task: Watchdog Monitor (Core 0) ----
 void taskWDTFunc(void* param) {
+  esp_task_wdt_add(NULL);
+
   while (true) {
     esp_task_wdt_reset();
 
@@ -440,7 +515,10 @@ void taskWDTFunc(void* param) {
       if (inactivity > 10000) { // 10 seconds without activity
         Serial.println("[WDT] ECU inactivity timeout, disconnecting...");
         ecuPollingActive = false;
-        ecuManager.disconnect();
+        if (xSemaphoreTake(klineMutex, pdMS_TO_TICKS(1000))) {
+          ecuManager.disconnect();
+          xSemaphoreGive(klineMutex);
+        }
       }
     }
 
@@ -454,6 +532,14 @@ void taskWDTFunc(void* param) {
     }
 
     vTaskDelay(pdMS_TO_TICKS(1000));
+  }
+}
+
+// ---- Task: LCD 16x2 & Button UI (Core 1) ----
+void taskLCDFunc(void* param) {
+  while (true) {
+    lcdUI.update();
+    vTaskDelay(pdMS_TO_TICKS(20));
   }
 }
 
@@ -496,6 +582,9 @@ void setup() {
   // K-Line mutex
   klineMutex = xSemaphoreCreateMutex();
 
+  // LCD 16x2 & Navigation Buttons
+  lcdUI.begin();
+
   // Watchdog timer
   esp_task_wdt_init(WDT_TIMEOUT_S, true);
   esp_task_wdt_add(NULL);
@@ -505,6 +594,7 @@ void setup() {
   xTaskCreatePinnedToCore(taskECUPollFunc, "ECUPoll", TASK_ECUPOLL_STACK, NULL, TASK_ECUPOLL_PRIORITY, &taskECUPoll, 0);
   xTaskCreatePinnedToCore(taskLoggerFunc, "Logger", TASK_LOGGER_STACK, NULL, TASK_LOGGER_PRIORITY, &taskLogger, 0);
   xTaskCreatePinnedToCore(taskWDTFunc, "WDT", TASK_WDT_STACK, NULL, TASK_WDT_PRIORITY, NULL, 0);
+  xTaskCreatePinnedToCore(taskLCDFunc, "LCD", TASK_LCD_STACK, NULL, TASK_LCD_PRIORITY, &taskLCD, 1);
 
   Serial.println("[Setup] ✅ All tasks created. System ready!");
   Serial.println("[Setup] Waiting for Bluetooth connection...");

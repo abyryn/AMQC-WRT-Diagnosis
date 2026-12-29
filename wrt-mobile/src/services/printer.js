@@ -2,6 +2,8 @@
 // WRT Garage — Thermal Printer Service (ESC/POS & Zebra ZPL II)
 // ============================================
 
+import { apiClient } from './api.js';
+
 export const KNOWN_BLE_SERVICES = [
   '000018f0-0000-1000-8000-00805f9b34fb', // Standard Mobile POS
   'e7810a71-73ae-499d-8c15-faa9aef0c3f2', // Zebra BLE Service
@@ -226,11 +228,11 @@ export const printerService = {
    * Send ZPL to Zebra Network Printer via backend proxy
    */
   async printZplNetwork(ip, port, zplContent) {
-    const res = await fetch('http://localhost:3000/api/printer/zpl/send', {
+    const res = await fetch(`${apiClient.baseUrl}/printer/zpl/send`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'X-API-Key': 'wrt-garage-api-key-change-this-in-production',
+        'X-API-Key': apiClient.apiKey,
       },
       body: JSON.stringify({ ip, port: port || 9100, zpl: zplContent }),
     });
@@ -277,7 +279,7 @@ export const printerService = {
         try {
           const s = await server.getPrimaryService(uuid);
           if (s) services.push(s);
-        } catch (ignore) {}
+        } catch (ignore) { }
       }
     }
 

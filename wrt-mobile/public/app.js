@@ -5,49 +5,47 @@
 
 // Runtime environment configuration with dynamic network fallback
 const envConfig = (typeof window !== 'undefined' && window.__ENV__) || {};
-const API_BASE = envConfig.API_BASE_URL || (typeof window !== 'undefined' && window.location
-  ? `${window.location.protocol}//${window.location.hostname}:3000/api`
-  : 'http://localhost:3000/api');
-const API_KEY = envConfig.API_KEY || 'wrt-garage-api-key-change-this-in-production';
+const API_BASE = envConfig.API_BASE_URL || 'http://31.56.56.254:9898/api';
+const API_KEY = envConfig.API_KEY || 'key_3Ik4lijkTePBQhZbpJkDSZfwLzrbgDSQ';
+
+console.log(`[WRT App] 🚀 Target API Backend: ${API_BASE}`);
 
 // Global Telemetry & App State
 const state = {
   activeView: 'view-dashboard',
-  isSimulating: true,
   isPaused: false,
-  simScenario: 'idle',
   sampleCount: 0,
-  
-  // Active Vehicle Specs
+
+  // Active Vehicle Specs (populated dynamically from ECU K-Line init)
   currentVehicle: {
-    name: 'Honda PCX 160 eSP+ (2023)',
-    modelCode: 'K1Z',
-    partNumber: '30400-K1Z-N01',
-    manufacturer: 'Shindengen',
-    protocol: 'Honda K-Line (Wakeup 70ms LOW / 120ms HIGH)',
-    plate: 'B 4521 WRT',
-    mileage: 14250,
+    name: 'Honda PGM-FI Diagnostic',
+    modelCode: '-',
+    partNumber: 'Menunggu ECU...',
+    manufacturer: '-',
+    protocol: 'Honda K-Line (10400 bps)',
+    plate: '-',
+    mileage: 0,
   },
 
-  // 14 Live Sensor Channels
+  // 14 Live Sensor Channels (Standby 0 / -- until real ECU data arrives)
   sensors: {
-    rpm: 1450,
-    tps_volt: 0.48,
+    rpm: 0,
+    tps_volt: 0.0,
     tps_pct: 0.0,
-    map_kpa: 34.2,
-    iat_celsius: 32.0, // Normal idle temperature
-    ect_celsius: 88.0,
-    o2_volt: 0.45,
-    battery_volt: 13.8,
-    iacv_pct: 28.0,
+    map_kpa: 0.0,
+    iat_celsius: 0.0,
+    ect_celsius: 0.0,
+    o2_volt: 0.0,
+    battery_volt: 0.0,
+    iacv_pct: 0.0,
     fuel_trim_pct: 0.0,
     ltft_pct: 0.0,
     vehicle_speed: 0,
-    inj_ms: 2.15,
-    ign_deg: 12.0,
+    inj_ms: 0.0,
+    ign_deg: 0.0,
   },
 
-  // Active DTC List (Initially empty - Normal healthy motor)
+  // Active DTC List (Initially empty - strictly real DTCs from ECU)
   activeDTCs: [],
 
   // AI Chat History
@@ -73,9 +71,10 @@ const state = {
 // Initialization on DOM Loaded
 // ============================================
 document.addEventListener('DOMContentLoaded', () => {
+  initBluetoothBridge();
   initNavigation();
   initVehicleSelector();
-  initTelemetryLoop();
+  initTelemetryControls();
   initDtcViewer();
   initAiStudio();
   initAiChat();
@@ -85,7 +84,428 @@ document.addEventListener('DOMContentLoaded', () => {
   initSessions();
   checkApiHealth();
   renderSensorsGrid();
+  updateDashboardGauges();
+  updateSensorGridValues();
 });
+
+// ============================================
+// 0. Dual-Platform ESP32 Bridge (Android BT Classic SPP & Laptop Web Serial)
+// ============================================
+const btLinkState = {
+  connected: false,
+  hasReceivedData: false,
+  mode: null, // 'android_bt' | 'web_serial' | null
+  targetDevice: 'WRT-Garage-ECU',
+  lastPacketTs: 0,
+  serialPort: null,
+  serialReader: null,
+  serialWriter: null,
+  serialReadLoopActive: false,
+};
+
+function isEsp32Connected() {
+  return btLinkState.connected;
+}
+
+async function sendToEsp32(payloadObjOrStr) {
+  const jsonStr = typeof payloadObjOrStr === 'string' ? payloadObjOrStr : JSON.stringify(payloadObjOrStr);
+
+  if (btLinkState.mode === 'android_bt' && window.AndroidBT && typeof window.AndroidBT.send === 'function') {
+    window.AndroidBT.send(jsonStr);
+    return true;
+  }
+
+  if (btLinkState.mode === 'web_serial' && btLinkState.serialWriter) {
+    try {
+      const encoder = new TextEncoder();
+      await btLinkState.serialWriter.write(encoder.encode(jsonStr + '\n'));
+      return true;
+    } catch (err) {
+      console.error('[WebSerial] Write error:', err);
+      window.onBluetoothStatus('error', err.message || 'Gagal mengirim data ke port serial');
+      return false;
+    }
+  }
+
+  return false;
+}
+
+async function connectLaptopWebSerial() {
+  if (!navigator.serial) {
+    showToast('Browser ini tidak mendukung Web Serial API. Gunakan Google Chrome atau Microsoft Edge di Laptop.', 'danger');
+    return;
+  }
+
+  try {
+    setKlinePillState('connecting', 'Pilih Port ESP32...');
+    const port = await navigator.serial.requestPort();
+    setKlinePillState('connecting', 'Membuka Port...');
+    await port.open({ baudRate: 115200 });
+
+    btLinkState.serialPort = port;
+    btLinkState.mode = 'web_serial';
+    btLinkState.serialWriter = port.writable.getWriter();
+    btLinkState.serialReadLoopActive = true;
+
+    window.onBluetoothStatus('connected', 'Port Serial Laptop (USB / BT SPP)');
+
+    // Listen for physical USB unplug / BT disconnect
+    port.addEventListener('disconnect', () => {
+      disconnectLaptopWebSerial();
+    });
+
+    // Start async line reader loop
+    readLaptopSerialLoop(port);
+  } catch (err) {
+    console.warn('[WebSerial] Connection cancelled or failed:', err);
+    setKlinePillState('disconnected', 'ESP32: Hubungkan');
+    if (err && err.name !== 'NotFoundError') {
+      showToast(`Gagal membuka port: ${err.message}`, 'danger');
+    }
+  }
+}
+
+async function readLaptopSerialLoop(port) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+
+  try {
+    while (port.readable && btLinkState.serialReadLoopActive) {
+      const reader = port.readable.getReader();
+      btLinkState.serialReader = reader;
+
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (value) {
+            buffer += decoder.decode(value, { stream: true });
+            let newlineIdx;
+            while ((newlineIdx = buffer.indexOf('\n')) !== -1) {
+              const line = buffer.slice(0, newlineIdx).trim();
+              buffer = buffer.slice(newlineIdx + 1);
+              if (line.length > 0) {
+                window.onBluetoothData(line);
+              }
+            }
+          }
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    }
+  } catch (err) {
+    if (btLinkState.serialReadLoopActive) {
+      console.warn('[WebSerial] Read loop ended:', err);
+    }
+  } finally {
+    if (btLinkState.connected && btLinkState.mode === 'web_serial') {
+      disconnectLaptopWebSerial();
+    }
+  }
+}
+
+async function disconnectLaptopWebSerial() {
+  btLinkState.serialReadLoopActive = false;
+
+  try {
+    if (btLinkState.serialReader) {
+      await btLinkState.serialReader.cancel();
+      btLinkState.serialReader = null;
+    }
+  } catch (e) {}
+
+  try {
+    if (btLinkState.serialWriter) {
+      btLinkState.serialWriter.releaseLock();
+      btLinkState.serialWriter = null;
+    }
+  } catch (e) {}
+
+  try {
+    if (btLinkState.serialPort) {
+      await btLinkState.serialPort.close();
+      btLinkState.serialPort = null;
+    }
+  } catch (e) {}
+
+  btLinkState.mode = null;
+  window.onBluetoothStatus('disconnected', 'Koneksi Port Serial Laptop diputus.');
+}
+
+function initBluetoothBridge() {
+  const pill = document.getElementById('klineStatusPill');
+
+  // Handle incoming data packets from ESP32 (both Android BT & Laptop Web Serial)
+  window.onBluetoothData = function (rawString) {
+    const trimmed = (rawString || '').trim();
+    if (!trimmed) return;
+
+    // If ESP32 sends plain text Serial logs (e.g. "[KLine] Performing Fast Init..."), display in Terminal View
+    if (!trimmed.startsWith('{')) {
+      console.log('[ESP32 Log]', trimmed);
+      const screen = document.getElementById('terminalScreen');
+      if (screen) {
+        const time = new Date().toLocaleTimeString('id-ID');
+        screen.insertAdjacentHTML(
+          'beforeend',
+          `<div class="term-line term-info"><span class="term-time">${time}</span> ${escapeHtml(trimmed)}</div>`
+        );
+        screen.scrollTop = screen.scrollHeight;
+      }
+      return;
+    }
+
+    try {
+      const msg = JSON.parse(trimmed);
+      btLinkState.lastPacketTs = Date.now();
+
+      // 1. Live ECU Sensor Stream (200ms / 5Hz)
+      if (msg.type === 'live_data' && msg.data) {
+        btLinkState.hasReceivedData = true;
+
+        const heroBadge = document.getElementById('heroKlineBadge');
+        if (heroBadge) {
+          heroBadge.textContent = 'K-Line Live';
+          heroBadge.className = 'meta-tag tag-success';
+        }
+        const liveFps = document.getElementById('liveFps');
+        if (liveFps) {
+          liveFps.textContent = 'Sampling: 5 Hz (ESP32 Live)';
+        }
+
+        if (!state.isPaused) {
+          const d = msg.data;
+          if (typeof d.rpm === 'number') state.sensors.rpm = d.rpm;
+          if (typeof d.tps === 'number') {
+            state.sensors.tps_volt = +d.tps.toFixed(2);
+            state.sensors.tps_pct = +((d.tps / 5.0) * 100).toFixed(1);
+          }
+          if (typeof d.ect === 'number') state.sensors.ect_celsius = +d.ect.toFixed(1);
+          if (typeof d.iat === 'number') state.sensors.iat_celsius = +d.iat.toFixed(1);
+          if (typeof d.map === 'number') state.sensors.map_kpa = +d.map.toFixed(1);
+          if (typeof d.o2 === 'number') state.sensors.o2_volt = +d.o2.toFixed(2);
+          if (typeof d.battery === 'number') state.sensors.battery_volt = +d.battery.toFixed(1);
+          if (typeof d.iacv === 'number') state.sensors.iacv_pct = d.iacv;
+          if (typeof d.fuel_trim === 'number') state.sensors.fuel_trim_pct = +d.fuel_trim.toFixed(1);
+          if (typeof d.speed === 'number') state.sensors.vehicle_speed = d.speed;
+
+          // Push real ECU values to chart waveform history
+          state.chartHistory.rpm.push(state.sensors.rpm);
+          state.chartHistory.tps.push(state.sensors.tps_volt * 1000);
+          state.chartHistory.o2.push(state.sensors.o2_volt * 3000);
+          state.chartHistory.ect.push(state.sensors.ect_celsius * 30);
+
+          if (state.chartHistory.rpm.length > state.chartHistory.maxPoints) {
+            state.chartHistory.rpm.shift();
+            state.chartHistory.tps.shift();
+            state.chartHistory.o2.shift();
+            state.chartHistory.ect.shift();
+          }
+
+          updateDashboardGauges();
+          updateSensorGridValues();
+          updateMiniChart();
+          updateMainChart();
+        }
+      }
+
+      // 2. Connect Handshake Result
+      else if (msg.type === 'connect_result') {
+        if (msg.success) {
+          setKlinePillState('connected', `ECU: ${msg.part_number || 'K1Z'} (OK)`);
+          showToast(`✅ ECU Honda Terhubung! Part: ${msg.part_number || 'OK'}`, 'success');
+          state.currentVehicle.partNumber = msg.part_number || 'OK';
+          const heroPart = document.getElementById('heroEcuPart');
+          if (heroPart) heroPart.textContent = `Part: ${msg.part_number || 'OK'}`;
+          const heroMfg = document.getElementById('heroEcuMfg');
+          if (heroMfg) heroMfg.textContent = `ECU: Aktif (10400bps)`;
+          const heroBike = document.getElementById('heroBikeName');
+          if (heroBike) heroBike.textContent = `Honda PGM-FI [${msg.part_number || 'ECU'}]`;
+        } else {
+          setKlinePillState('error', 'ECU: Handshake Gagal');
+          showToast('❌ Inisialisasi K-Line ke ECU gagal. Cek kontak motor & kabel DLC.', 'danger');
+        }
+      }
+
+      // 3. Read DTC Result
+      else if (msg.type === 'dtc_result') {
+        if (msg.success) {
+          state.activeDTCs = (msg.dtc || []).map((d) => ({
+            code: d.code,
+            name: `ECU DTC Code ${d.code}`,
+            sensor: 'ECU',
+            circuit: d.status || 'Active',
+            priority: 'high',
+            mil_status: 'on',
+            status: d.status || 'active',
+          }));
+          renderDtcList();
+          if (state.activeDTCs.length > 0) {
+            showToast(`⚠️ Terdeteksi ${state.activeDTCs.length} kode kerusakan dari ECU!`, 'warning');
+          } else {
+            showToast('✅ ECU Bersih: Tidak ada DTC aktif terdeteksi.', 'success');
+          }
+        }
+      }
+
+      // 4. Clear DTC Result
+      else if (msg.type === 'clear_dtc_result') {
+        if (msg.success) {
+          state.activeDTCs = [];
+          renderDtcList();
+          showToast('✅ Memori Kerusakan (DTC) Berhasil Dihapus & Lampu MIL Reset!', 'success');
+        } else {
+          showToast('❌ Gagal mereset memori ECU.', 'danger');
+        }
+      }
+
+      // 5. Raw Terminal Response
+      else if (msg.type === 'raw_result') {
+        const screen = document.getElementById('terminalScreen');
+        if (screen) {
+          const time = new Date().toLocaleTimeString('id-ID');
+          screen.insertAdjacentHTML(
+            'beforeend',
+            `<div class="term-line term-rx"><span class="term-time">${time}</span> RX &lt;- ${msg.rx || '(kosong)'}</div>`
+          );
+          screen.scrollTop = screen.scrollHeight;
+        }
+      }
+
+      // 6. Generic Status / Ping Response
+      else if (msg.type === 'pong' || msg.type === 'status') {
+        showToast(`ESP32 Online: Firmware v${msg.fw || msg.firmware || '2.0.0'}`, 'info');
+      }
+    } catch (e) {
+      console.warn('[ESP32] Non-JSON payload received:', rawString);
+    }
+  };
+
+  // Handle connection status changes from Native Bridge or Web Serial
+  window.onBluetoothStatus = function (status, message) {
+    console.log(`[ESP32 Link Status] ${status}: ${message}`);
+    if (status === 'connected') {
+      btLinkState.connected = true;
+      if (!btLinkState.mode && window.AndroidBT) {
+        btLinkState.mode = 'android_bt';
+      }
+      setKlinePillState('connecting', 'ESP32 Konek -> Init ECU...');
+      showToast(`Terhubung ke ${message}. Menginisialisasi K-Line Honda...`, 'info');
+      setTimeout(() => {
+        sendToEsp32({ cmd: 'connect', mode: 0 });
+      }, 600);
+    } else if (status === 'connecting') {
+      setKlinePillState('connecting', 'Menghubungkan...');
+    } else if (status === 'disconnected') {
+      btLinkState.connected = false;
+      btLinkState.hasReceivedData = false;
+      btLinkState.mode = null;
+      setKlinePillState('disconnected', 'ESP32: Hubungkan');
+      const heroBadge = document.getElementById('heroKlineBadge');
+      if (heroBadge) {
+        heroBadge.textContent = 'K-Line Terputus';
+        heroBadge.className = 'meta-tag tag-offline';
+      }
+      const liveFps = document.getElementById('liveFps');
+      if (liveFps) {
+        liveFps.textContent = 'Sampling: Standby';
+      }
+      showToast(message || 'Koneksi ESP32 terputus.', 'warning');
+      updateDashboardGauges();
+      updateSensorGridValues();
+    } else if (status === 'error') {
+      btLinkState.connected = false;
+      btLinkState.hasReceivedData = false;
+      setKlinePillState('disconnected', 'ESP32: Error');
+      const heroBadge = document.getElementById('heroKlineBadge');
+      if (heroBadge) {
+        heroBadge.textContent = 'K-Line Error';
+        heroBadge.className = 'meta-tag tag-offline';
+      }
+      showToast(`ESP32: ${message}`, 'danger');
+      updateDashboardGauges();
+      updateSensorGridValues();
+    }
+  };
+
+  // Click on Status Pill to Connect or Disconnect (Auto-detects Android APK vs Laptop Browser)
+  pill?.addEventListener('click', async () => {
+    // 1. Android APK Native Bluetooth Bridge
+    if (window.AndroidBT && typeof window.AndroidBT.connect === 'function') {
+      if (btLinkState.connected) {
+        if (confirm('Koneksi Bluetooth ke ESP32 sedang aktif. Apakah ingin memutuskan koneksi?')) {
+          window.AndroidBT.disconnect();
+        }
+      } else {
+        try {
+          btLinkState.mode = 'android_bt';
+          const raw = window.AndroidBT.getPairedDevices();
+          const list = JSON.parse(raw || '[]');
+          const esp = list.find((d) => d.name && d.name.includes('WRT-Garage'));
+          if (esp) {
+            showToast(`Menghubungkan ke ${esp.name} (${esp.address})...`, 'info');
+            window.AndroidBT.connect(esp.address);
+          } else if (list.length > 0) {
+            const devNames = list.map((d, i) => `${i + 1}. ${d.name} (${d.address})`).join('\n');
+            const choice = prompt(`Pilih nomor perangkat Bluetooth:\n${devNames}`, '1');
+            const idx = parseInt(choice, 10) - 1;
+            if (idx >= 0 && idx < list.length) {
+              window.AndroidBT.connect(list[idx].address);
+            }
+          } else {
+            if (confirm('Belum ada perangkat ESP32 "WRT-Garage-ECU" yang di-pair di HP.\n\nBuka Pengaturan Bluetooth HP sekarang?')) {
+              window.AndroidBT.openBluetoothSettings();
+            }
+          }
+        } catch (e) {
+          window.AndroidBT.connect('WRT-Garage-ECU');
+        }
+      }
+      return;
+    }
+
+    // 2. Laptop Browser Web Serial API (USB Cable or Laptop Bluetooth SPP COM Port)
+    if (navigator.serial) {
+      if (btLinkState.connected && btLinkState.mode === 'web_serial') {
+        if (confirm('Koneksi Port Serial Laptop ke ESP32 sedang aktif. Putuskan koneksi?')) {
+          await disconnectLaptopWebSerial();
+        }
+      } else {
+        await connectLaptopWebSerial();
+      }
+      return;
+    }
+
+    showToast('Gunakan aplikasi Android APK atau browser Google Chrome / Microsoft Edge di Laptop untuk terhubung ke ESP32.', 'warning');
+  });
+
+  // Auto-connect on startup if in Android app and paired device found
+  if (window.AndroidBT && typeof window.AndroidBT.getPairedDevices === 'function') {
+    try {
+      const list = JSON.parse(window.AndroidBT.getPairedDevices() || '[]');
+      const esp = list.find((d) => d.name && d.name.includes('WRT-Garage'));
+      if (esp) {
+        btLinkState.mode = 'android_bt';
+        console.log('[Bluetooth] Auto-connecting to paired ESP32:', esp.name);
+        window.AndroidBT.connect(esp.address);
+      }
+    } catch (e) {}
+  }
+}
+
+function setKlinePillState(type, label) {
+  const pill = document.getElementById('klineStatusPill');
+  const text = document.getElementById('klineStatusText');
+  if (!pill || !text) return;
+
+  pill.classList.remove('status-connected', 'status-connecting', 'status-disconnected');
+  if (type === 'connected') pill.classList.add('status-connected');
+  else if (type === 'connecting') pill.classList.add('status-connecting');
+  else pill.classList.add('status-disconnected');
+
+  text.textContent = label;
+}
 
 // ============================================
 // 1. Navigation Controller & Mobile Drawer
@@ -190,15 +610,6 @@ function initNavigation() {
   document.getElementById('btnQuickClearDtc')?.addEventListener('click', () => {
     clearDtcAction();
   });
-
-  // Sim toggle
-  const simToggleBtn = document.getElementById('simToggleBtn');
-  simToggleBtn?.addEventListener('click', () => {
-    state.isSimulating = !state.isSimulating;
-    simToggleBtn.classList.toggle('active', state.isSimulating);
-    document.getElementById('simToggleText').textContent = state.isSimulating ? 'Simulasi: ON' : 'Simulasi: PAUSED';
-    showToast(state.isSimulating ? 'Simulasi telemetri dilanjutkan' : 'Simulasi telemetri dihentikan', 'info');
-  });
 }
 
 function switchView(viewId) {
@@ -238,132 +649,35 @@ function initVehicleSelector() {
 }
 
 // ============================================
-// 3. Telemetry Stream & Simulation Engine
+// 3. Telemetry Stream Controls (Hardware Only)
 // ============================================
-function initTelemetryLoop() {
-  const scenarioSelect = document.getElementById('simScenarioSelect');
-  scenarioSelect?.addEventListener('change', (e) => {
-    state.simScenario = e.target.value;
-    applyScenario(state.simScenario);
-  });
-
+function initTelemetryControls() {
   const pauseBtn = document.getElementById('btnPauseTelemetry');
   pauseBtn?.addEventListener('click', () => {
     state.isPaused = !state.isPaused;
     document.getElementById('btnPauseText').textContent = state.isPaused ? 'Resume Stream' : 'Pause Stream';
-    showToast(state.isPaused ? 'Stream telemetri dijeda' : 'Stream telemetri berjalan', 'info');
+    showToast(state.isPaused ? 'Stream telemetri dijeda' : 'Stream telemetri dilanjutkan', 'info');
   });
 
   const exportBtn = document.getElementById('btnExportCsv');
   exportBtn?.addEventListener('click', () => {
     exportTelemetryCsv();
   });
-
-  // Run telemetry loop at 20 Hz (50ms interval)
-  setInterval(() => {
-    if (state.isSimulating && !state.isPaused) {
-      updateSimulationStep();
-      updateDashboardGauges();
-      updateSensorGridValues();
-      updateMiniChart();
-      updateMainChart();
-    }
-  }, 50);
-}
-
-function applyScenario(scenario) {
-  if (scenario === 'fault_iat') {
-    state.sensors.iat_celsius = -40.0;
-    if (!state.activeDTCs.some((d) => d.code === 'P0113')) {
-      state.activeDTCs.push({
-        code: 'P0113',
-        name: 'Intake Air Temperature Sensor High Input',
-        sensor: 'IAT',
-        circuit: 'Signal High / Open',
-        priority: 'medium',
-        mil_status: 'on',
-        status: 'active',
-      });
-      renderDtcList();
-    }
-    showToast('Simulasi: Sensor IAT terbuka (-40°C) & DTC P0113 aktif', 'danger');
-  } else if (scenario === 'fault_overheat') {
-    state.sensors.ect_celsius = 118.0;
-    state.sensors.iat_celsius = 45.0;
-    showToast('Simulasi: Temperatur mesin overheating (118°C)', 'danger');
-  } else if (scenario === 'fault_battery') {
-    state.sensors.battery_volt = 10.4;
-    showToast('Simulasi: Tegangan aki drop di bawah 11V', 'danger');
-  } else if (scenario === 'idle') {
-    state.sensors.rpm = 1450;
-    state.sensors.tps_volt = 0.48;
-    state.sensors.tps_pct = 0.0;
-    state.sensors.map_kpa = 34.2;
-    state.sensors.battery_volt = 13.8;
-  }
-}
-
-function updateSimulationStep() {
-  state.sampleCount++;
-  const t = state.sampleCount * 0.1;
-
-  if (state.simScenario === 'idle') {
-    // Normal small jitter around 1450 RPM
-    state.sensors.rpm = Math.round(1450 + Math.sin(t * 1.5) * 35 + (Math.random() * 20 - 10));
-    state.sensors.tps_volt = +(0.48 + Math.sin(t * 0.5) * 0.01).toFixed(2);
-    state.sensors.tps_pct = 0.0;
-    state.sensors.map_kpa = +(34.0 + Math.cos(t) * 1.2).toFixed(1);
-    state.sensors.o2_volt = +(0.45 + Math.sin(t * 2.0) * 0.35).toFixed(2); // Lambda switching cycle
-    state.sensors.battery_volt = +(13.8 + Math.sin(t * 0.2) * 0.15).toFixed(1);
-    state.sensors.ect_celsius = +(88.0 + Math.sin(t * 0.05) * 2.0).toFixed(1);
-    state.sensors.inj_ms = +(2.45 + Math.sin(t) * 0.08).toFixed(2);
-    state.sensors.ign_deg = +(12.0 + Math.cos(t) * 0.5).toFixed(1);
-    state.sensors.vehicle_speed = 0;
-  } else if (state.simScenario === 'revving') {
-    // Blip gas cycles
-    const wave = Math.abs(Math.sin(t * 0.6));
-    state.sensors.rpm = Math.round(1450 + wave * 5800);
-    state.sensors.tps_volt = +(0.48 + wave * 3.2).toFixed(2);
-    state.sensors.tps_pct = +(wave * 80).toFixed(1);
-    state.sensors.map_kpa = +(34.0 + wave * 52.0).toFixed(1);
-    state.sensors.o2_volt = +(0.2 + wave * 0.7).toFixed(2);
-    state.sensors.battery_volt = +(14.2 + wave * 0.3).toFixed(1);
-    state.sensors.inj_ms = +(2.45 + wave * 6.5).toFixed(2);
-    state.sensors.ign_deg = +(12.0 + wave * 18.0).toFixed(1);
-  } else if (state.simScenario === 'cruising') {
-    state.sensors.rpm = Math.round(4800 + Math.sin(t) * 120);
-    state.sensors.tps_volt = 1.85;
-    state.sensors.tps_pct = 32.0;
-    state.sensors.vehicle_speed = Math.round(62 + Math.sin(t * 0.4) * 3);
-    state.sensors.map_kpa = 58.4;
-    state.sensors.battery_volt = 14.3;
-    state.sensors.o2_volt = +(0.45 + Math.sin(t * 3.0) * 0.4).toFixed(2);
-  }
-
-  // Push to chart buffer
-  state.chartHistory.rpm.push(state.sensors.rpm);
-  state.chartHistory.tps.push(state.sensors.tps_volt * 1000); // Scale for graph visibility
-  state.chartHistory.o2.push(state.sensors.o2_volt * 3000);
-  state.chartHistory.ect.push(state.sensors.ect_celsius * 30);
-
-  if (state.chartHistory.rpm.length > state.chartHistory.maxPoints) {
-    state.chartHistory.rpm.shift();
-    state.chartHistory.tps.shift();
-    state.chartHistory.o2.shift();
-    state.chartHistory.ect.shift();
-  }
 }
 
 function updateDashboardGauges() {
+  const isLive = btLinkState.hasReceivedData;
+
   // RPM Display & Arc
   const rpmElem = document.getElementById('dashRpmVal');
-  if (rpmElem) rpmElem.textContent = state.sensors.rpm.toLocaleString();
+  if (rpmElem) rpmElem.textContent = isLive ? state.sensors.rpm.toLocaleString() : '--';
+  const rpmUnit = document.getElementById('dashRpmUnit');
+  if (rpmUnit) rpmUnit.textContent = isLive ? 'RPM (Live)' : 'RPM (Standby)';
 
   const rpmArc = document.getElementById('rpmArc');
   if (rpmArc) {
-    // 0 to 12000 RPM maps to 251.2 to 0 offset
     const maxRpm = 12000;
-    const progress = Math.min(1, Math.max(0, state.sensors.rpm / maxRpm));
+    const progress = isLive ? Math.min(1, Math.max(0, state.sensors.rpm / maxRpm)) : 0;
     const offset = 251.2 * (1 - progress);
     rpmArc.style.strokeDashoffset = offset;
     rpmArc.style.stroke = state.sensors.rpm > 9000 ? '#ef4444' : state.sensors.rpm > 7000 ? '#f59e0b' : '#38bdf8';
@@ -371,15 +685,20 @@ function updateDashboardGauges() {
 
   // ECT Suhu Mesin
   const ectElem = document.getElementById('dashEctVal');
-  if (ectElem) ectElem.textContent = Math.round(state.sensors.ect_celsius);
+  if (ectElem) ectElem.textContent = isLive ? Math.round(state.sensors.ect_celsius) : '--';
   const ectBar = document.getElementById('ectProgressBar');
   if (ectBar) {
-    const ectPct = Math.min(100, Math.max(0, (state.sensors.ect_celsius / 130) * 100));
+    const ectPct = isLive ? Math.min(100, Math.max(0, (state.sensors.ect_celsius / 130) * 100)) : 0;
     ectBar.style.width = `${ectPct}%`;
   }
+  const ectFan = document.getElementById('ectFanStatus');
+  if (ectFan) ectFan.textContent = isLive ? (state.sensors.ect_celsius >= 98 ? 'Kipas: ON' : 'Kipas: OFF') : 'Kipas: --';
   const ectBadge = document.getElementById('ectStatusBadge');
   if (ectBadge) {
-    if (state.sensors.ect_celsius > 105) {
+    if (!isLive) {
+      ectBadge.textContent = 'Standby';
+      ectBadge.className = 'badge-status';
+    } else if (state.sensors.ect_celsius > 105) {
       ectBadge.textContent = 'Overheat';
       ectBadge.className = 'badge-status status-danger';
     } else {
@@ -390,15 +709,20 @@ function updateDashboardGauges() {
 
   // Battery Voltage
   const battElem = document.getElementById('dashBattVal');
-  if (battElem) battElem.textContent = state.sensors.battery_volt;
+  if (battElem) battElem.textContent = isLive ? (typeof state.sensors.battery_volt === 'number' ? state.sensors.battery_volt.toFixed(1) : state.sensors.battery_volt) : '--';
   const battBar = document.getElementById('battProgressBar');
   if (battBar) {
-    const battPct = Math.min(100, Math.max(0, ((state.sensors.battery_volt - 9) / 7) * 100));
+    const battPct = isLive ? Math.min(100, Math.max(0, ((state.sensors.battery_volt - 9) / 7) * 100)) : 0;
     battBar.style.width = `${battPct}%`;
   }
+  const battKiprok = document.getElementById('battKiprokStatus');
+  if (battKiprok) battKiprok.textContent = isLive ? (state.sensors.battery_volt >= 13.2 ? 'Kiprok: Aktif' : 'Kiprok: Standby') : 'Kiprok: --';
   const battBadge = document.getElementById('battStatusBadge');
   if (battBadge) {
-    if (state.sensors.battery_volt < 11.5) {
+    if (!isLive) {
+      battBadge.textContent = 'Standby';
+      battBadge.className = 'badge-status';
+    } else if (state.sensors.battery_volt < 11.5) {
       battBadge.textContent = 'Drop / Lemah';
       battBadge.className = 'badge-status status-danger';
     } else if (state.sensors.battery_volt < 12.8) {
@@ -412,35 +736,86 @@ function updateDashboardGauges() {
 
   // TPS
   const tpsElem = document.getElementById('dashTpsVal');
-  if (tpsElem) tpsElem.textContent = state.sensors.tps_volt;
+  if (tpsElem) tpsElem.textContent = isLive ? (typeof state.sensors.tps_volt === 'number' ? state.sensors.tps_volt.toFixed(2) : state.sensors.tps_volt) : '--';
   const tpsPctElem = document.getElementById('dashTpsPct');
-  if (tpsPctElem) tpsPctElem.textContent = `(${state.sensors.tps_pct}%)`;
+  if (tpsPctElem) tpsPctElem.textContent = isLive ? `(${state.sensors.tps_pct}%)` : '(--%)';
   const tpsBar = document.getElementById('tpsProgressBar');
   if (tpsBar) {
-    const tpsPct = Math.min(100, Math.max(0, (state.sensors.tps_volt / 5.0) * 100));
+    const tpsPct = isLive ? Math.min(100, Math.max(0, (state.sensors.tps_volt / 5.0) * 100)) : 0;
     tpsBar.style.width = `${tpsPct}%`;
+  }
+  const tpsBadge = document.getElementById('tpsStatusBadge');
+  if (tpsBadge) {
+    if (!isLive) {
+      tpsBadge.textContent = 'Standby';
+      tpsBadge.className = 'badge-status';
+    } else if (state.sensors.tps_pct > 5) {
+      tpsBadge.textContent = 'Open';
+      tpsBadge.className = 'badge-status status-good';
+    } else {
+      tpsBadge.textContent = 'Closed';
+      tpsBadge.className = 'badge-status status-good';
+    }
   }
 
   // Secondary Mini Metrics
   const iatElem = document.getElementById('dashIatVal');
+  const iatNote = document.getElementById('dashIatNote');
   if (iatElem) {
-    if (state.sensors.iat_celsius <= -30) {
+    if (!isLive) {
+      iatElem.textContent = '-- °C';
+      iatElem.className = 'mini-value';
+      if (iatNote) { iatNote.textContent = 'Standby'; iatNote.className = 'mini-note'; }
+    } else if (state.sensors.iat_celsius <= -30) {
       iatElem.textContent = `${state.sensors.iat_celsius} °C`;
       iatElem.className = 'mini-value text-danger';
+      if (iatNote) { iatNote.textContent = 'Open Circuit'; iatNote.className = 'mini-note text-danger'; }
     } else {
       iatElem.textContent = `${state.sensors.iat_celsius} °C`;
       iatElem.className = 'mini-value';
+      if (iatNote) { iatNote.textContent = 'Normal'; iatNote.className = 'mini-note text-success'; }
     }
   }
 
   const mapElem = document.getElementById('dashMapVal');
-  if (mapElem) mapElem.textContent = `${state.sensors.map_kpa} kPa`;
+  const mapNote = document.getElementById('dashMapNote');
+  if (mapElem) mapElem.textContent = isLive ? `${state.sensors.map_kpa} kPa` : '-- kPa';
+  if (mapNote) {
+    mapNote.textContent = isLive ? 'Intake Vacuum' : 'Standby';
+    mapNote.className = isLive ? 'mini-note text-success' : 'mini-note';
+  }
 
   const o2Elem = document.getElementById('dashO2Val');
-  if (o2Elem) o2Elem.textContent = `${state.sensors.o2_volt} V`;
+  const o2Note = document.getElementById('dashO2Note');
+  if (o2Elem) o2Elem.textContent = isLive ? `${state.sensors.o2_volt} V` : '-- V';
+  if (o2Note) {
+    o2Note.textContent = isLive ? 'Lambda Active' : 'Standby';
+    o2Note.className = isLive ? 'mini-note text-cyan' : 'mini-note';
+  }
+
+  const iacvElem = document.getElementById('dashIacvVal');
+  const iacvNote = document.getElementById('dashIacvNote');
+  if (iacvElem) iacvElem.textContent = isLive ? `${state.sensors.iacv_pct} %` : '-- %';
+  if (iacvNote) iacvNote.textContent = isLive ? 'Idle Control' : 'Standby';
+
+  const stftElem = document.getElementById('dashStftVal');
+  const stftNote = document.getElementById('dashStftNote');
+  if (stftElem) stftElem.textContent = isLive ? `${state.sensors.fuel_trim_pct} %` : '-- %';
+  if (stftNote) {
+    stftNote.textContent = isLive ? 'Fuel Trim' : 'Standby';
+    stftNote.className = isLive ? 'mini-note text-success' : 'mini-note';
+  }
 
   const speedElem = document.getElementById('dashSpeedVal');
-  if (speedElem) speedElem.textContent = `${state.sensors.vehicle_speed} km/h`;
+  const speedNote = document.getElementById('dashSpeedNote');
+  if (speedElem) speedElem.textContent = isLive ? `${state.sensors.vehicle_speed} km/h` : '-- km/h';
+  if (speedNote) speedNote.textContent = isLive ? 'VSS Sensor' : 'Standby';
+
+  const injElem = document.getElementById('dashInjVal');
+  if (injElem) injElem.textContent = isLive ? `${state.sensors.inj_ms} ms` : '-- ms';
+
+  const ignElem = document.getElementById('dashIgnVal');
+  if (ignElem) ignElem.textContent = isLive ? `${state.sensors.ign_deg} °` : '-- °';
 }
 
 // ============================================
@@ -577,7 +952,7 @@ function renderSensorsGrid() {
         </div>
         <div class="sensor-sub-info">
           <span>Standar: ${s.std}</span>
-          <span class="badge-status status-good" id="sensor_stat_${s.id}">Normal</span>
+          <span class="badge-status" id="sensor_stat_${s.id}">Standby</span>
         </div>
       </div>
     `;
@@ -585,11 +960,22 @@ function renderSensorsGrid() {
 }
 
 function updateSensorGridValues() {
+  const isLive = btLinkState.hasReceivedData;
   SENSOR_METADATA.forEach((s) => {
     const valElem = document.getElementById(`sensor_val_${s.id}`);
     const cardElem = document.getElementById(`sensor_card_${s.id}`);
     const statElem = document.getElementById(`sensor_stat_${s.id}`);
     if (!valElem) return;
+
+    if (!isLive) {
+      valElem.textContent = '--';
+      if (cardElem) cardElem.classList.remove('anomaly');
+      if (statElem) {
+        statElem.textContent = 'Standby';
+        statElem.className = 'badge-status';
+      }
+      return;
+    }
 
     const val = state.sensors[s.id];
     valElem.textContent = val !== undefined ? val : '--';
@@ -617,7 +1003,7 @@ function exportTelemetryCsv() {
   let csv = 'Timestamp,RPM,TPS_V,MAP_kPa,IAT_C,ECT_C,O2_V,VBAT_V,IACV_Pct,Speed_kmh\n';
   const now = new Date().toISOString();
   for (let i = 0; i < state.chartHistory.rpm.length; i++) {
-    csv += `${now},${state.chartHistory.rpm[i]},${(state.chartHistory.tps[i]/1000).toFixed(2)},34.2,${state.sensors.iat_celsius},${state.sensors.ect_celsius},${state.sensors.o2_volt},${state.sensors.battery_volt},28,${state.sensors.vehicle_speed}\n`;
+    csv += `${now},${state.chartHistory.rpm[i]},${(state.chartHistory.tps[i] / 1000).toFixed(2)},34.2,${state.sensors.iat_celsius},${state.sensors.ect_celsius},${state.sensors.o2_volt},${state.sensors.battery_volt},28,${state.sensors.vehicle_speed}\n`;
   }
 
   const blob = new Blob([csv], { type: 'text/csv' });
@@ -631,7 +1017,7 @@ function exportTelemetryCsv() {
 }
 
 // ============================================
-// 6. DTC Viewer & Clear DTC
+// 6. DTC Viewer & Clear DTC (Hardware Only)
 // ============================================
 function initDtcViewer() {
   renderDtcList();
@@ -641,11 +1027,14 @@ function initDtcViewer() {
     clearDtcAction();
   });
 
-  const addDtcBtn = document.getElementById('btnAddDtcBtn');
-  addDtcBtn?.addEventListener('click', () => {
-    const select = document.getElementById('addTestDtcSelect');
-    const code = select.value;
-    injectDtc(code);
+  const readDtcBtn = document.getElementById('btnReadDtcEcu');
+  readDtcBtn?.addEventListener('click', () => {
+    if (isEsp32Connected()) {
+      showToast('Mengirim perintah Baca DTC (0x73) ke ECU via ESP32...', 'info');
+      sendToEsp32({ cmd: 'read_dtc' });
+    } else {
+      showToast('❌ ESP32 belum terhubung. Klik tombol "ESP32: Hubungkan" di kanan atas terlebih dahulu!', 'danger');
+    }
   });
 
   document.getElementById('btnDiagnoseDtcList')?.addEventListener('click', () => {
@@ -709,7 +1098,7 @@ function renderDtcList() {
   }
 }
 
-window.selectDtcDetail = async function(code) {
+window.selectDtcDetail = async function (code) {
   document.querySelectorAll('.dtc-item-card').forEach((c) => {
     c.classList.toggle('selected', c.getAttribute('data-dtc') === code);
   });
@@ -740,39 +1129,13 @@ window.selectDtcDetail = async function(code) {
   }
 };
 
-async function injectDtc(code) {
-  try {
-    const res = await fetch(`${API_BASE}/dtc-db/${code}`);
-    if (res.ok) {
-      const json = await res.json();
-      const dtc = json.data;
-      if (!state.activeDTCs.some((d) => d.code === code)) {
-        state.activeDTCs.push({
-          code: dtc.code,
-          name: dtc.name,
-          sensor: dtc.sensor,
-          circuit: dtc.circuit,
-          priority: dtc.priority,
-          mil_status: 'on',
-          status: 'active',
-        });
-        renderDtcList();
-        selectDtcDetail(code);
-        showToast(`DTC ${code} berhasil diinjeksikan!`, 'info');
-      } else {
-        showToast(`DTC ${code} sudah ada dalam daftar aktif!`, 'warning');
-      }
-    }
-  } catch (e) {
-    showToast(`Gagal menginjeksi DTC ${code}`, 'danger');
-  }
-}
-
 function clearDtcAction() {
-  state.activeDTCs = [];
-  state.sensors.iat_celsius = 32.0; // Reset sensor to normal
-  renderDtcList();
-  showToast('Perintah K-Line "72 05 04 00 85" Terkirim: ECM Berhasil Direset & MIL Dimatikan', 'success');
+  if (isEsp32Connected()) {
+    showToast('Mengirim perintah Reset ECM / Clear DTC (0x74) ke ESP32...', 'info');
+    sendToEsp32({ cmd: 'clear_dtc' });
+    return;
+  }
+  showToast('❌ Gagal: ESP32 belum terhubung ke ECU motor!', 'danger');
 }
 
 // ============================================
@@ -783,72 +1146,6 @@ function initAiStudio() {
   form?.addEventListener('submit', async (e) => {
     e.preventDefault();
     await executeAiDiagnosis();
-  });
-
-  // Preset Condition Buttons Handler
-  const presetBtns = document.querySelectorAll('.preset-btn');
-  presetBtns.forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const preset = btn.getAttribute('data-preset');
-      presetBtns.forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-
-      const complaintInput = document.getElementById('aiComplaint');
-
-      if (preset === 'normal') {
-        state.activeDTCs = [];
-        state.sensors.iat_celsius = 32.0;
-        state.sensors.ect_celsius = 88.0;
-        state.sensors.battery_volt = 13.8;
-        if (complaintInput) {
-          complaintInput.value = 'Motor dalam kondisi sehat dan halus, tidak ada lampu MIL berkedip. Ingin cek kesehatan sistem sensor PGM-FI secara berkala.';
-        }
-        renderDtcList();
-        showToast('Preset: Kondisi Motor Normal & Sehat (Tanpa DTC)', 'success');
-      } else if (preset === 'fault_iat') {
-        state.sensors.iat_celsius = -40.0;
-        if (!state.activeDTCs.some((d) => d.code === 'P0113')) {
-          state.activeDTCs.push({
-            code: 'P0113',
-            name: 'Intake Air Temperature Sensor High Input',
-            sensor: 'IAT',
-            circuit: 'Signal High / Open',
-            priority: 'medium',
-            mil_status: 'on',
-            status: 'active',
-          });
-        }
-        if (complaintInput) {
-          complaintInput.value = 'Motor brebet saat digas di tarikan awal, lampu MIL berkedip 9 kali setelah terkena hujan, dan konsumsi bensin terasa lebih boros.';
-        }
-        renderDtcList();
-        showToast('Preset: Fault Sensor IAT Terbuka (-40°C & DTC P0113)', 'danger');
-      } else if (preset === 'fault_overheat') {
-        state.sensors.ect_celsius = 118.0;
-        if (complaintInput) {
-          complaintInput.value = 'Temperatur radiator terasa sangat tinggi (118°C), cairan coolant meluap ke reservoir, dan kipas radiator menyala terus.';
-        }
-        showToast('Preset: Fault Temperatur Overheating (118°C)', 'warning');
-      } else if (preset === 'fault_battery') {
-        state.sensors.battery_volt = 10.4;
-        if (!state.activeDTCs.some((d) => d.code === 'P0562')) {
-          state.activeDTCs.push({
-            code: 'P0562',
-            name: 'Battery Voltage Low',
-            sensor: 'BATTERY',
-            circuit: 'Charging System',
-            priority: 'high',
-            mil_status: 'on',
-            status: 'active',
-          });
-        }
-        if (complaintInput) {
-          complaintInput.value = 'Starter elektrik motor terasa sangat lemah saat pagi hari, tegangan aki terdeteksi drop di bawah 11 Volt.';
-        }
-        renderDtcList();
-        showToast('Preset: Fault Tegangan Aki Low (10.4V & DTC P0562)', 'warning');
-      }
-    });
   });
 
   document.getElementById('btnTransferToPrinter')?.addEventListener('click', () => {
@@ -880,6 +1177,16 @@ async function executeAiDiagnosis() {
   const spinner = document.getElementById('aiSpinner');
   const btnText = document.getElementById('btnRunAiText');
 
+  const complaintText = document.getElementById('aiComplaint')?.value?.trim() || '';
+  if (!btLinkState.hasReceivedData && state.activeDTCs.length === 0 && !complaintText) {
+    showToast('⚠️ Belum ada data motor. Silakan hubungkan ESP32 K-Line atau ketik keluhan motor pelanggan.', 'warning');
+    btn.disabled = false;
+    spinner.classList.add('hidden');
+    btnText.textContent = 'Jalankan 3-Layer AI Diagnosis';
+    console.groupEnd();
+    return;
+  }
+
   btn.disabled = true;
   spinner.classList.remove('hidden');
   btnText.textContent = 'Memproses 3-Layer AI Diagnosis...';
@@ -892,19 +1199,19 @@ async function executeAiDiagnosis() {
       model_code: state.currentVehicle.modelCode,
     },
     technician: document.getElementById('aiTechnician')?.value || 'Mekanik WRT',
-    mileage: parseInt(document.getElementById('aiMileage')?.value || 14250, 10),
-    complaint: document.getElementById('aiComplaint')?.value || '',
+    mileage: parseInt(document.getElementById('aiMileage')?.value || 0, 10),
+    complaint: complaintText,
     dtc: {
       active: state.activeDTCs.map((d) => d.code),
       pending: [],
     },
     live_data: document.getElementById('aiIncludeLive')?.checked ? state.sensors : null,
-    freeze_frame: document.getElementById('aiIncludeFreeze')?.checked ? {
-      dtc_trigger: state.activeDTCs[0]?.code || 'P0113',
-      rpm_at_trigger: 1450,
-      ect_at_trigger: 85,
+    freeze_frame: document.getElementById('aiIncludeFreeze')?.checked && state.activeDTCs.length > 0 ? {
+      dtc_trigger: state.activeDTCs[0].code,
+      rpm_at_trigger: state.sensors.rpm,
+      ect_at_trigger: state.sensors.ect_celsius,
       iat_at_trigger: state.sensors.iat_celsius,
-      load_at_trigger: 28,
+      load_at_trigger: Math.round(state.sensors.tps_pct),
     } : null,
     include_receipt: document.getElementById('aiIncludeReceipt')?.checked || true,
   };
@@ -988,7 +1295,7 @@ function renderAiResult(result) {
   }
   latencyDisplay += ` • Engine: ${meta.ai_model || 'WRT Engine'}`;
   document.getElementById('aiResultMeta').textContent = latencyDisplay;
-  
+
   const riskBadge = document.getElementById('aiRiskBadge');
 
   if (!result.success || ai.error) {
@@ -1021,7 +1328,7 @@ function renderAiResult(result) {
   if (ai.primary_cause) {
     document.getElementById('aiPrimaryCauseDesc').textContent = ai.primary_cause.description;
     document.getElementById('aiConfidencePill').textContent = `Keyakinan: ${ai.primary_cause.confidence || '90%'}`;
-    
+
     const evContainer = document.getElementById('aiEvidenceList');
     if (evContainer && ai.primary_cause.evidence) {
       evContainer.innerHTML = ai.primary_cause.evidence.map((ev) => `
@@ -1359,7 +1666,7 @@ function initPrinterView() {
           try {
             const s = await server.getPrimaryService(uuid);
             if (s) services.push(s);
-          } catch (ignore) {}
+          } catch (ignore) { }
         }
       }
 
@@ -1428,7 +1735,7 @@ function initPrinterView() {
     const base64Data = btoa(unescape(encodeURIComponent(printPayload)));
     const rawbtUrl = `rawbt:data:text/plain;base64,${base64Data}`;
     showToast(`Membuka RawBT (${isEscPos ? 'Thermal ESC/POS' : 'Zebra ZPL'})...`, 'info');
-    
+
     // Trigger intent via anchor click to bypass popup blockers
     const link = document.createElement('a');
     link.href = rawbtUrl;
@@ -1847,13 +2154,15 @@ function updateZplCodeArea() {
 }
 
 function updateReceiptPreview() {
+  const isLive = btLinkState.hasReceivedData;
   const shopName = document.getElementById('receiptShopName')?.value || 'WRT DIAGNOSIS Agent AI';
   const shopAddr = document.getElementById('receiptShopAddress')?.value || 'Jl. Otista Raya No. 88 | WA: 0812-3456-7890';
-  const plate = document.getElementById('receiptPlate')?.value || 'B 4521 WRT';
-  const motor = document.getElementById('receiptMotor')?.value || state.currentVehicle.name || 'Honda PCX 160 eSP+';
+  const plate = document.getElementById('receiptPlate')?.value || '--';
+  const motor = document.getElementById('receiptMotor')?.value || (isLive ? state.currentVehicle.name : '--');
   const tech = document.getElementById('receiptTech')?.value || 'Mekanik WRT';
   const notes = document.getElementById('receiptNotes')?.value || 'Garansi servis sensor 14 hari kerja.';
-  const odo = `${(state.currentVehicle.mileage || 14250).toLocaleString('id-ID')} KM`;
+  const odoVal = document.getElementById('aiMileage')?.value || state.currentVehicle.mileage;
+  const odo = odoVal ? `${Number(odoVal).toLocaleString('id-ID')} KM` : '-- KM';
 
   document.getElementById('rtShopName').textContent = shopName;
   document.getElementById('rtShopAddr').textContent = shopAddr;
@@ -1874,22 +2183,35 @@ function updateReceiptPreview() {
           <div>Status: AKTIF ${d.code === 'P0113' ? '(9 KEDIPAN MIL)' : ''}</div>
         </div>
       `).join('');
-    } else {
+    } else if (isLive) {
       dtcContainer.innerHTML = '<div class="r-dtc-item"><div><strong>[ECM NORMAL]</strong></div><div>Status: TIDAK ADA KODE ERROR</div></div>';
+    } else {
+      dtcContainer.innerHTML = '<div class="r-dtc-item"><div><strong>[MENUNGGU SCAN ECU]</strong></div><div>Status: --</div></div>';
     }
   }
 
   // Dynamically update Telemetry in preview
   const telemContainer = document.getElementById('rtTelemetryGrid');
   if (telemContainer) {
-    telemContainer.innerHTML = `
-      <div>RPM : ${state.sensors.rpm.toLocaleString('id-ID')} rpm</div>
-      <div>ECT : ${state.sensors.ect_celsius} °C</div>
-      <div>IAT : ${state.sensors.iat_celsius} °C ${state.sensors.iat_celsius <= -30 ? '(ANOMALI)' : ''}</div>
-      <div>TPS : ${state.sensors.tps_volt} V</div>
-      <div>VBAT: ${state.sensors.battery_volt} V</div>
-      <div>MAP : ${state.sensors.map_kpa} kPa</div>
-    `;
+    if (isLive) {
+      telemContainer.innerHTML = `
+        <div>RPM : ${state.sensors.rpm.toLocaleString('id-ID')} rpm</div>
+        <div>ECT : ${state.sensors.ect_celsius} °C</div>
+        <div>IAT : ${state.sensors.iat_celsius} °C ${state.sensors.iat_celsius <= -30 ? '(ANOMALI)' : ''}</div>
+        <div>TPS : ${state.sensors.tps_volt} V</div>
+        <div>VBAT: ${state.sensors.battery_volt} V</div>
+        <div>MAP : ${state.sensors.map_kpa} kPa</div>
+      `;
+    } else {
+      telemContainer.innerHTML = `
+        <div>RPM : -- rpm</div>
+        <div>ECT : -- °C</div>
+        <div>IAT : -- °C</div>
+        <div>TPS : -- V</div>
+        <div>VBAT: -- V</div>
+        <div>MAP : -- kPa</div>
+      `;
+    }
   }
 
   updateZplCodeArea();
@@ -1948,7 +2270,7 @@ function filterEcuTable(query) {
   const q = query.toLowerCase();
   const filtered = state.motorsDatabase.map((g) => ({
     model: g.model,
-    variants: g.variants.filter((v) => 
+    variants: g.variants.filter((v) =>
       g.model.toLowerCase().includes(q) ||
       v.model_code.toLowerCase().includes(q) ||
       v.part_number.toLowerCase().includes(q) ||
@@ -1959,7 +2281,7 @@ function filterEcuTable(query) {
   renderEcuTable(filtered);
 }
 
-window.selectMotorPreset = function(model, code, part, mfg) {
+window.selectMotorPreset = function (model, code, part, mfg) {
   state.currentVehicle.name = `${model} (${code})`;
   state.currentVehicle.modelCode = code;
   state.currentVehicle.partNumber = part;
@@ -2012,24 +2334,22 @@ function sendTerminalHex(hex) {
 
   const time = new Date().toLocaleTimeString('id-ID');
   screen.insertAdjacentHTML('beforeend', `
-    <div class="term-line term-tx"><span class="term-time">${time}</span> TX -> ${hex}</div>
+    <div class="term-line term-tx"><span class="term-time">${time}</span> TX -&gt; ${hex}</div>
   `);
 
-  // Simulate responses
-  setTimeout(() => {
-    const clean = hex.replace(/\s+/g, '').toUpperCase();
-    let rx = '02 04 7F 11 6A';
-    if (clean.startsWith('72050000')) rx = '02 04 00 7F D5 (Fast Init Wakeup OK)';
-    else if (clean.startsWith('72057100')) rx = '02 06 71 01 13 05 62 A2 (DTC: P0113, P0562)';
-    else if (clean.startsWith('72077200')) rx = '02 12 72 05 AB 30 58 00 22 2C 00 1C 04 00 00 00 8C (Live Data Table 0)';
-    else if (clean.startsWith('72057000')) rx = '02 0B 70 33 30 34 30 30 2D 4B 31 5A A1 [Part: 30400-K1Z-N01]';
-    else if (clean.startsWith('72050400')) rx = '02 04 04 00 F6 (ECM Cleared)';
-
-    screen.insertAdjacentHTML('beforeend', `
-      <div class="term-line term-rx"><span class="term-time">${new Date().toLocaleTimeString('id-ID')}</span> RX <- ${rx}</div>
-    `);
+  // If connected to ESP32 (via Android Bluetooth or Laptop Web Serial), send raw frame to hardware
+  if (isEsp32Connected()) {
+    sendToEsp32({ cmd: 'raw', hex: hex });
     screen.scrollTop = screen.scrollHeight;
-  }, 120);
+    return;
+  }
+
+  // Real Hardware Mode & Offline: Report error honestly!
+  screen.insertAdjacentHTML('beforeend', `
+    <div class="term-line term-error" style="color: #ef4444;"><span class="term-time">${time}</span> [ERROR] Gagal kirim: ESP32 belum terhubung ke ECU motor!</div>
+  `);
+  screen.scrollTop = screen.scrollHeight;
+  showToast('❌ ESP32 Offline: Klik "ESP32: Hubungkan" terlebih dahulu!', 'danger');
 }
 
 // ============================================
@@ -2106,7 +2426,7 @@ async function createNewSessionPrompt() {
   }
 }
 
-window.viewSessionDetail = function(id) {
+window.viewSessionDetail = function (id) {
   showToast(`Membuka sesi servis ID: ${id.substring(0, 8)}...`, 'info');
   switchView('view-ai');
 };
@@ -2121,7 +2441,7 @@ async function checkApiHealth() {
   try {
     const res = await fetch(`${API_BASE}/health`);
     if (res.ok) {
-      if (text) text.textContent = 'API: Online (Port 3000)';
+      if (text) text.textContent = 'API: Online';
       if (pill) pill.className = 'status-pill status-connected';
     } else {
       throw new Error();

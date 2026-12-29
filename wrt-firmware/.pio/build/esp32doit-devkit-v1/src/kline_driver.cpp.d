@@ -134,4 +134,6 @@
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32/include/esp_hw_support/include/soc/esp32/spiram.h \
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/cores/esp32/io_pin_remap.h \
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/cores/esp32/Arduino.h \
- config.h ecu_data.h
+ config.h ecu_data.h \
+ C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32/include/driver/include/driver/uart.h \
+ C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32/include/esp_ringbuf/include/freertos/ringbuf.h

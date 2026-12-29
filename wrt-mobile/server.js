@@ -54,11 +54,10 @@ const server = http.createServer((req, res) => {
 
   // Dynamic runtime configuration injection from environment (.env)
   if (reqPath === '/config.js') {
-    const hostHeader = req.headers.host ? req.headers.host.split(':')[0] : 'localhost';
-    const dynamicApiBase = process.env.API_BASE_URL || `http://${hostHeader}:3000/api`;
+    const dynamicApiBase = process.env.API_BASE_URL || 'http://31.56.56.254:9898/api';
     const configPayload = {
       API_BASE_URL: dynamicApiBase,
-      API_KEY: process.env.API_KEY || 'wrt-garage-api-key-change-this-in-production',
+      API_KEY: process.env.API_KEY || 'key_3Ik4lijkTePBQhZbpJkDSZfwLzrbgDSQ',
       DEFAULT_PRINTER_IP: process.env.DEFAULT_PRINTER_IP || '192.168.1.100',
       DEFAULT_PRINTER_PORT: parseInt(process.env.DEFAULT_PRINTER_PORT) || 9100,
     };
@@ -101,7 +100,7 @@ const server = http.createServer((req, res) => {
 });
 
 server.listen(PORT, '0.0.0.0', () => {
-  const backendUrl = process.env.API_BASE_URL || `http://localhost:3000/api`;
+  const backendUrl = process.env.API_BASE_URL || `http://31.56.56.254:9898/api`;
   console.log('============================================');
   console.log('  WRT Garage — Frontend Web & Mobile App v2.0');
   console.log('  Honda PGM-FI AI Diagnostic Tool');

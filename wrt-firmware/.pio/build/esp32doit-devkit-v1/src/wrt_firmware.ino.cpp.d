@@ -148,4 +148,5 @@
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/libraries/LittleFS/src/LittleFS.h \
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/libraries/FS/src/FS.h \
  C:/Users/axioo/.platformio/packages/framework-arduinoespressif32/tools/sdk/esp32/include/esp_system/include/esp_task_wdt.h \
- config.h ecu_data.h ecu_manager.h kline_driver.h ring_buffer.h
+ config.h ecu_data.h ecu_manager.h kline_driver.h ring_buffer.h lcd_ui.h \
+ .pio/libdeps/esp32doit-devkit-v1/LiquidCrystal/src/LiquidCrystal.h

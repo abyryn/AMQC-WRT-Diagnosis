@@ -23,7 +23,14 @@ public:
   bool connect(InitMode mode = INIT_AUTO);
   void disconnect();
   bool isConnected();
-  ECUState getState() { return _state; }
+  ECUState getState() const { return _state; }
+  const ECUInfo& getECUInfo() const { return _ecuInfo; }
+
+  // Hardware polarity & loopback diagnostics
+  bool runHardwareDiag(KLineDiagInfo* outDiag = nullptr);
+  void setPolarity(bool txInverted, bool rxInverted) { _kline.setPolarity(txInverted, rxInverted); }
+  const KLineDiagInfo& getDiagInfo() const { return _kline.getDiagInfo(); }
+  const char* getDiagShortMessage() const { return _kline.getDiagShortMessage(); }
 
   // ECU operations
   bool readDTC(DTCRecord* records, uint8_t* count);
@@ -32,7 +39,7 @@ public:
   bool readFreezeFrame(FreezeFrame* frame);
   bool readECUInfo(ECUInfo* info);
 
-  // Keep-alive (must be called periodically)
+  // Keep-alive (called periodically when bus is idle)
   bool sendKeepAlive();
 
   // Raw terminal mode
@@ -40,20 +47,28 @@ public:
 
   // Status
   const char* getStateString();
-  uint32_t getLastActivityMs() { return _lastActivity; }
+  uint32_t getLastActivityMs() const { return _lastActivity; }
 
 private:
   KLineDriver _kline;
   ECUState    _state;
   ECUInfo     _ecuInfo;
+  uint8_t     _activeLiveSubTable;
+  uint8_t     _isoPidStep;
+  bool        _liveProbeExhausted;
+  uint8_t     _keepAliveFailures;
   uint32_t    _lastActivity;
   uint32_t    _lastKeepAlive;
 
-  // Honda data parsing
+  // ISO 9141-2 (5-Baud) helpers for Supra X 125 FI KPH Gen 1
+  bool queryIso9141Pid(uint8_t pid, uint8_t* resp, size_t* respLen);
+  bool readLiveDataIso9141(LiveData* data);
+
+  // Honda Keihin data parsing
   void parseDTCResponse(const uint8_t* data, size_t len, DTCRecord* records, uint8_t* count);
-  void parseLiveDataResponse(const uint8_t* data, size_t len, LiveData* out);
+  void parseLiveDataResponse(const uint8_t* data, size_t len, uint8_t subTable, LiveData* out);
   void parseFreezeFrameResponse(const uint8_t* data, size_t len, FreezeFrame* out);
-  void parseECUInfoResponse(const uint8_t* data, size_t len, ECUInfo* out);
+  void parseECUInfoResponse(const uint8_t* data, size_t len, size_t payloadOffset, ECUInfo* out);
   void dtcBytesToCode(uint8_t high, uint8_t low, char* codeStr);
 };
 

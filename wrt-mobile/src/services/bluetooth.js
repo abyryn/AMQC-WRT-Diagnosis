@@ -1,57 +1,122 @@
 // ============================================
-// WRT Garage — Bluetooth SPP & K-Line Simulation Service
+// WRT Garage — Bluetooth SPP & K-Line Service
+// Matches ESP32 Firmware Protocol (JSON over Bluetooth Classic SPP)
 // ============================================
 
-export const bluetoothService = {
-  isConnected: true,
-  deviceName: 'WRT_KLINE_ESP32',
-  baudRate: 10400,
-  protocol: 'ISO 14230 Fast Init',
-
-  init() {
-    console.log('[Bluetooth] Initialized Bluetooth SPP & ESP32 K-Line Adapter Driver.');
-    return true;
-  },
-
-  async connect(address) {
-    console.log(`[Bluetooth] Connecting to ${address || this.deviceName}...`);
-    this.isConnected = true;
-    return { success: true, device: this.deviceName, protocol: this.protocol };
-  },
-
-  async disconnect() {
+export class BluetoothService {
+  constructor() {
     this.isConnected = false;
-    return { success: true };
-  },
+    this.deviceName = 'WRT-Garage-ECU';
+    this.deviceMac = null;
+    this.listeners = new Map();
+  }
 
-  async sendHexCommand(hexString) {
-    console.log(`[Bluetooth] TX ➔ ${hexString}`);
-    // Simulate K-Line ECU responses based on standard Honda PGM-FI commands
-    const cleanHex = hexString.replace(/\s+/g, '').toUpperCase();
-    
-    if (cleanHex.startsWith('72050000')) {
-      // Fast init wakeup response
-      return { tx: hexString, rx: '02 04 00 7F D5', status: 'ACK_OK', desc: 'Fast Init Wakeup Success' };
-    }
-    if (cleanHex.startsWith('72057100')) {
-      // Read DTC response
-      return { tx: hexString, rx: '02 06 71 01 13 05 62 A2', status: 'DTC_RECEIVED', dtc: ['P0113', 'P0562'] };
-    }
-    if (cleanHex.startsWith('72077200')) {
-      // Read Table 0 Live Data
-      return { tx: hexString, rx: '02 12 72 05 AB 30 58 00 22 2C 00 1C 04 00 00 00 8C', status: 'LIVE_DATA_RECEIVED' };
-    }
-    if (cleanHex.startsWith('72057000')) {
-      // Read ECU Part Number
-      return { tx: hexString, rx: '02 0B 70 33 30 34 30 30 2D 4B 31 5A A1', status: 'PART_NO', partNumber: '30400-K1Z-N01' };
-    }
-    if (cleanHex.startsWith('72050400')) {
-      // Clear DTC
-      return { tx: hexString, rx: '02 04 04 00 F6', status: 'DTC_CLEARED', desc: 'ECU Memory Cleared & MIL Reset' };
-    }
+  // Check if running inside Android APK with Native Bluetooth Bridge
+  isNativeAndroid() {
+    return typeof window !== 'undefined' && !!window.AndroidBT;
+  }
 
-    return { tx: hexString, rx: '02 04 7F 11 6A', status: 'ACK_GENERIC' };
-  },
-};
+  // Get list of paired Bluetooth devices
+  getPairedDevices() {
+    if (this.isNativeAndroid() && typeof window.AndroidBT.getPairedDevices === 'function') {
+      try {
+        const raw = window.AndroidBT.getPairedDevices();
+        return JSON.parse(raw);
+      } catch (e) {
+        console.error('[BluetoothService] Failed to parse paired devices:', e);
+        return [];
+      }
+    }
+    return [];
+  }
 
+  // Connect to ESP32 by device name or MAC address
+  connect(deviceIdentifier = 'WRT-Garage-ECU') {
+    if (this.isNativeAndroid()) {
+      console.log(`[BluetoothService] Connecting via Native Android Bridge to ${deviceIdentifier}...`);
+      window.AndroidBT.connect(deviceIdentifier);
+      return true;
+    }
+    console.warn('[BluetoothService] Native AndroidBT bridge not found. Running in browser simulation mode.');
+    return false;
+  }
+
+  // Disconnect from ESP32
+  disconnect() {
+    if (this.isNativeAndroid()) {
+      window.AndroidBT.disconnect();
+    }
+    this.isConnected = false;
+  }
+
+  // Send a JSON command to ESP32
+  sendCommand(cmdObj) {
+    const payload = typeof cmdObj === 'string' ? cmdObj : JSON.stringify(cmdObj);
+    if (this.isNativeAndroid()) {
+      window.AndroidBT.send(payload);
+      return true;
+    }
+    console.warn('[BluetoothService] Cannot send command: Native bridge not connected.');
+    return false;
+  }
+
+  // High-Level ESP32 / ECU Commands
+  connectECU(mode = 0) {
+    return this.sendCommand({ cmd: 'connect', mode });
+  }
+
+  disconnectECU() {
+    return this.sendCommand({ cmd: 'disconnect' });
+  }
+
+  readDTC() {
+    return this.sendCommand({ cmd: 'read_dtc' });
+  }
+
+  clearDTC() {
+    return this.sendCommand({ cmd: 'clear_dtc' });
+  }
+
+  readLiveData() {
+    return this.sendCommand({ cmd: 'read_live' });
+  }
+
+  readFreezeFrame() {
+    return this.sendCommand({ cmd: 'read_freeze' });
+  }
+
+  sendRawHex(hexString) {
+    return this.sendCommand({ cmd: 'raw', hex: hexString });
+  }
+
+  ping() {
+    return this.sendCommand({ cmd: 'ping' });
+  }
+
+  // Subscribe to parsed event messages (live_data, dtc_result, etc.)
+  on(eventType, callback) {
+    if (!this.listeners.has(eventType)) {
+      this.listeners.set(eventType, []);
+    }
+    this.listeners.get(eventType).push(callback);
+  }
+
+  // Triggered when data arrives from ESP32
+  handleIncomingData(rawString) {
+    try {
+      const data = JSON.parse(rawString);
+      const type = data.type;
+      if (type && this.listeners.has(type)) {
+        this.listeners.get(type).forEach((cb) => cb(data));
+      }
+      if (this.listeners.has('*')) {
+        this.listeners.get('*').forEach((cb) => cb(data));
+      }
+    } catch (err) {
+      console.warn('[BluetoothService] Failed to parse incoming packet:', rawString);
+    }
+  }
+}
+
+export const bluetoothService = new BluetoothService();
 export default bluetoothService;
